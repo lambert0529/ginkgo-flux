@@ -103,20 +103,6 @@ public class WebClientProperties {
     private double retryJitter = 0.5;
 
     /**
-     * 是否记录请求体
-     * true表示记录请求体内容到日志，false表示不记录
-     * 注意：记录大型请求体可能影响性能
-     */
-    private boolean logRequestBody = false;
-
-    /**
-     * 是否记录响应体
-     * true表示记录响应体内容到日志，false表示不记录
-     * 注意：记录大型响应体可能影响性能
-     */
-    private boolean logResponseBody = false;
-
-    /**
      * TraceId请求头名称
      * 用于在分布式系统中传递追踪ID的HTTP头名称
      */

@@ -13,6 +13,7 @@
         <module>flux-bom</module>
         <module>flux-stream-mock</module>
         <module>flux-webclient</module>
+        <module>flux-openai</module>
     </modules>
 
     <properties>

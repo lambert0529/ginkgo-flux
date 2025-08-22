@@ -4,6 +4,7 @@ import cn.hutool.core.util.IdUtil;
 import com.lambert.ginkgo.exception.WebClientException;
 import com.lambert.ginkgo.properties.WebClientProperties;
 import io.netty.channel.ChannelOption;
+import io.netty.handler.logging.LogLevel;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
@@ -12,7 +13,10 @@ import io.netty.handler.timeout.WriteTimeoutHandler;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.core.codec.DecodingException;
 import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferFactory;
+import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
@@ -26,11 +30,15 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.resources.ConnectionProvider;
+import reactor.netty.transport.logging.AdvancedByteBufFormat;
 import reactor.util.context.Context;
 import reactor.util.retry.Retry;
 
 import javax.net.ssl.SSLException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -119,7 +127,8 @@ public class WebClientTemplate {
                 .trustManager(InsecureTrustManagerFactory.INSTANCE)
                 .build();
         // 配置HTTP客户端（基于Reactor Netty）
-        httpClient = httpClient.secure(sslContextSpec -> sslContextSpec.sslContext(sslContext))
+        httpClient = httpClient
+                .secure(sslContextSpec -> sslContextSpec.sslContext(sslContext))
                 // 压缩支持
                 .compress(true)
                 // 保持连接
@@ -152,7 +161,8 @@ public class WebClientTemplate {
 
         // 添加各种过滤器：日志、追踪、错误处理等
                 // 请求日志过滤器
-        builder.filter(logRequest())
+        builder
+                .filter(logRequest())
                 // 响应日志过滤器
                 .filter(logResponse())
                 // TraceId传递过滤器
@@ -176,15 +186,8 @@ public class WebClientTemplate {
                 // 记录请求方法和URL
                 log.debug("发送请求: {} {}", request.method(), request.url());
                 // 记录请求头信息
-                request.headers().forEach((name, values) ->
-                        values.forEach(value -> log.debug("请求头: {}={}", name, value)));
-
-                // 如果配置了记录请求体且请求体存在
-                if (properties.isLogRequestBody() && request.body() != null) {
-                    // 注意：实际项目中需要更复杂的逻辑来安全地记录请求体
-                    // 直接读取请求体可能会导致原始请求体无法被正确发送
-                    // 生产环境中对大型请求体不建议记录
-                }
+                HttpHeaders headers = request.headers();
+                log.debug("请求头: {}", headers);
             }
             // 返回原始请求（不做修改）
             return Mono.just(request);
@@ -197,37 +200,19 @@ public class WebClientTemplate {
      * @return 配置好的响应日志ExchangeFilterFunction
      */
     private ExchangeFilterFunction logResponse() {
-        return ExchangeFilterFunction.ofResponseProcessor(response -> {
+        return ExchangeFilterFunction.ofResponseProcessor(originalResponse -> {
             // 仅在DEBUG级别日志启用时记录
             if (log.isDebugEnabled()) {
                 // 记录响应状态码
-                log.debug("收到响应: {}", response.statusCode());
+                log.debug("响应状态码: {}", originalResponse.statusCode());
                 // 记录响应头信息
-                response.headers().asHttpHeaders().forEach((name, values) ->
-                        values.forEach(value -> log.debug("响应头: {}={}", name, value)));
-
-                // 如果配置了记录响应体
-                if (properties.isLogResponseBody()) {
-                    // 读取响应体并记录日志，同时确保原始响应体仍然可用
-                    return response.bodyToMono(String.class)
-                            .flatMap(body -> {
-                                // 记录响应体内容
-                                log.debug("响应体: {}", body);
-                                // 创建新的响应，包含原始状态码、头信息和已读取的响应体
-                                ClientResponse newResponse = ClientResponse.create(response.statusCode())
-                                        .headers(headers -> headers.addAll(response.headers().asHttpHeaders()))
-                                        .cookies(cookies -> cookies.addAll(response.cookies()))
-                                        .body(response.bodyToFlux(DataBuffer.class))
-                                        .build();
-                                return Mono.just(newResponse);
-                            });
-                }
+                HttpHeaders httpHeaders = originalResponse.headers().asHttpHeaders();
+                log.debug("响应头: {}", httpHeaders);
             }
             // 返回原始响应（不做修改）
-            return Mono.just(response);
+            return Mono.just(originalResponse);
         });
     }
-
     /**
      * 创建TraceId过滤器
      * 用于在分布式系统中传递追踪ID，实现请求的全链路追踪
@@ -315,6 +300,22 @@ public class WebClientTemplate {
                 .retrieve()
                 // 将响应体转换为指定类型的Mono
                 .bodyToMono(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("GET {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("GET {} 响应体解码失败: {}", url, e.getMessage());
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("GET {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
                 // 应用重试策略
                 .transform(withRetry())
                 // 指定订阅线程池
@@ -343,8 +344,37 @@ public class WebClientTemplate {
                 .headers(httpHeaders -> httpHeaders.addAll(headers))
                 .retrieve()
                 .bodyToMono(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("GET {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("GET {} 响应体解码失败: ",url , e);
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("GET {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
                 .transform(withRetry())
                 .subscribeOn(Schedulers.fromExecutorService(executorService));
+    }
+
+    /**
+     * 执行普通POST请求
+     * @param url 请求URL（可以是相对路径或绝对路径）
+     * @param requestBody 请求体对象
+     * @param responseType 响应数据的类型
+     * @param <T> 请求体数据的泛型类型
+     * @param <R> 响应数据的泛型类型
+     * @return 包含响应数据的Mono对象
+     */
+    public <T, R> Mono<R> post(String url, T requestBody, Class<R> responseType) {
+        return post(url, requestBody, responseType, HttpHeaders.EMPTY);
     }
 
     /**
@@ -364,10 +394,25 @@ public class WebClientTemplate {
                 .body(Mono.just(requestBody), requestBody.getClass())
                 .retrieve()
                 .bodyToMono(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("POST {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("POST {} 响应体解码失败: ", url, e);
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("POST {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
                 .transform(withRetry())
                 .subscribeOn(Schedulers.fromExecutorService(executorService));
     }
-
     /**
      * 执行流式POST请求（以Flux作为请求体）
      * 适用于需要发送大量数据或流式数据的场景
@@ -380,15 +425,70 @@ public class WebClientTemplate {
      * @param <R> 响应数据的泛型类型
      * @return 包含响应数据的Mono对象
      */
-    public <T, R> Mono<R> postFlux(String url, Flux<T> requestFlux, Class<T> requestType, Class<R> responseType, HttpHeaders headers) {
+    public <T, R> Flux<R> postFlux(String url, Mono<T> requestFlux, Class<T> requestType, Class<R> responseType, HttpHeaders headers) {
         return webClient.post()
                 .uri(url)
                 .headers(httpHeaders -> httpHeaders.addAll(headers))
                 // 设置流式请求体
                 .body(requestFlux, requestType)
                 .retrieve()
-                .bodyToMono(responseType)
-                .transform(withRetry())
+                .bodyToFlux(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("POST {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("POST {} 响应体解码失败: {}", url, e.getMessage());
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("POST {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
+                .retryWhen(retrySpec())
+                .subscribeOn(Schedulers.fromExecutorService(executorService));
+    }
+    /**
+     * 执行流式POST请求（以Flux作为请求体）
+     * 适用于需要发送大量数据或流式数据的场景
+     * @param url 请求URL（可以是相对路径或绝对路径）
+     * @param requestFlux 流式请求体
+     * @param requestType 请求体元素的类型
+     * @param responseType 响应数据的类型
+     * @param headers 请求头信息
+     * @param <T> 请求体元素的泛型类型
+     * @param <R> 响应数据的泛型类型
+     * @return 包含响应数据的Mono对象
+     */
+    public <T, R> Flux<R> postFlux(String url, Flux<T> requestFlux, Class<T> requestType, Class<R> responseType, HttpHeaders headers) {
+        return webClient.post()
+                .uri(url)
+                .headers(httpHeaders -> httpHeaders.addAll(headers))
+                // 设置流式请求体
+                .body(requestFlux, requestType)
+                .retrieve()
+                .bodyToFlux(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("POST {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("POST {} 响应体解码失败: {}", url, e.getMessage());
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("POST {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
+                .retryWhen(retrySpec())
                 .subscribeOn(Schedulers.fromExecutorService(executorService));
     }
 
@@ -408,6 +508,22 @@ public class WebClientTemplate {
                 .retrieve()
                 // 将响应体转换为指定类型的Flux
                 .bodyToFlux(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("POST {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("POST {} 响应体解码失败: {}", url, e.getMessage());
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("POST {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
                 // 应用重试策略
                 .retryWhen(retrySpec())
                 .subscribeOn(Schedulers.fromExecutorService(executorService));
@@ -434,6 +550,22 @@ public class WebClientTemplate {
                 .headers(httpHeaders -> httpHeaders.addAll(headers))
                 .retrieve()
                 .bodyToFlux(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("POST {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("POST {} 响应体解码失败: {}", url, e.getMessage());
+                    return Mono.justOrEmpty((T) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("POST {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
                 .retryWhen(retrySpec())
                 .subscribeOn(Schedulers.fromExecutorService(executorService));
     }
@@ -459,6 +591,22 @@ public class WebClientTemplate {
                 .body(requestFlux, requestType)
                 .retrieve()
                 .bodyToFlux(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("POST {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("POST {} 响应体解码失败: {}", url, e.getMessage());
+                    return Mono.justOrEmpty((R) getDefaultInstance(responseType));
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("POST {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
                 // 将流式响应收集到Map中
                 .collectMap(keyExtractor)
                 .transform(withRetry())
@@ -486,6 +634,22 @@ public class WebClientTemplate {
                 .retrieve()
                 // 使用ParameterizedTypeReference处理泛型
                 .bodyToMono(responseType)
+                // 3. 处理空响应体（仅当流正常完成且无数据时触发）
+                .switchIfEmpty(Mono.defer(() -> {
+                    log.warn("POST {} 返回空响应体", url);
+                    // 返回默认值或空对象（避免后续处理NPE）
+                    return Mono.justOrEmpty((T) null);
+                }))
+                // 4. 处理解码错误（如响应体非JSON格式）
+                .onErrorResume(DecodingException.class, e -> {
+                    log.error("POST {} 响应体解码失败: {}", url, e.getMessage());
+                    return Mono.justOrEmpty((T) null);
+                })
+                // 5. 处理其他网络错误（如连接超时）
+                .onErrorResume(e -> {
+                    log.error("POST {} 调用失败: {}", url, e.getMessage());
+                    return Mono.error(new RuntimeException("接口调用失败: " + e.getMessage()));
+                })
                 .transform(withRetry())
                 .subscribeOn(Schedulers.fromExecutorService(executorService));
     }
@@ -526,7 +690,18 @@ public class WebClientTemplate {
                         // 当重试耗尽时，抛出包含原始异常的新异常
                         new WebClientException("重试次数耗尽", retrySignal.failure()));
     }
-
+    /**
+     * 创建目标类型的默认实例（避免空指针）
+     */
+    private <R> R getDefaultInstance(Class<R> type) {
+        try {
+            // 尝试通过无参构造函数创建实例
+            return type.getDeclaredConstructor().newInstance();
+        } catch (Exception e) {
+            // 无法创建实例时返回null（上游需处理null）
+            return null;
+        }
+    }
     /**
      * 销毁方法，用于释放资源
      * 主要负责关闭自定义线程池，避免资源泄漏

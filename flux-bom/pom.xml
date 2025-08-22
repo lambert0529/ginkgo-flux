@@ -21,7 +21,7 @@
         <dependencies>
             <dependency>
                 <groupId>com.lambert.ginkgo</groupId>
-                <artifactId>flux-core</artifactId>
+                <artifactId>flux-webclient</artifactId>
                 <version>${revision}</version>
             </dependency>
             <!--hutool bom 工具类-->

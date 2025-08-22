@@ -1,0 +1,15 @@
+server:
+  port: 8888
+logging:
+  level:
+    root: info
+    com.lambert.ginkgo: debug
+ginkgo:
+  openai:
+    api-key: sk-12b80fac5fec40468f8c58b09b7590db
+    base-url: https://api.deepseek.com
+    default-model: deepseek-reasoner
+    web-client-properties:
+      connect-timeout: 10000
+      read-timeout: 60000
+      response-timeout: 100000
